@@ -40,6 +40,12 @@ public class FileRepositoryImpl extends AbstractSqlRepository implements FileRep
 
     @Override
     public Future<FileRecord> create(FileRecord fileRecord) {
+        return this.insert(fileRecord)
+                .compose(_ -> this.syncAlbumData(fileRecord))
+                .onSuccess(r -> log.trace("Successfully created file record: %s".formatted(fileRecord.id())));
+    }
+
+    private Future<Void> insert(FileRecord fileRecord) {
         return SqlTemplate
                 .forUpdate(sqlClient, """
                         INSERT INTO file_record(id, unique_id, telegram_id, chat_id, message_id, media_album_id, date, has_sensitive_content,
@@ -54,30 +60,37 @@ public class FileRepositoryImpl extends AbstractSqlRepository implements FileRep
                         """)
                 .mapFrom(FileRecord.PARAM_MAPPER)
                 .execute(fileRecord)
-                .map(r -> fileRecord)
-                .compose(r -> {
-                    if (Objects.equals(r.type(), "thumbnail")) {
-                        return Future.succeededFuture(r);
-                    } else {
-                        return this.updateAlbumDataByMediaAlbumId(fileRecord.mediaAlbumId(), fileRecord.caption(), fileRecord.reactionCount()).map(r);
-                    }
-                })
-                .onSuccess(r -> log.trace("Successfully created file record: %s".formatted(fileRecord.id())));
+                .mapEmpty();
+    }
+
+    private Future<FileRecord> syncAlbumData(FileRecord fileRecord) {
+        if (Objects.equals(fileRecord.type(), "thumbnail")) {
+            return Future.succeededFuture(fileRecord);
+        }
+        return this.updateAlbumDataByMediaAlbumId(fileRecord.mediaAlbumId(), fileRecord.caption(), fileRecord.reactionCount())
+                .map(fileRecord);
+    }
+
+    private Future<Boolean> insertUnlessExists(FileRecord fileRecord) {
+        return this.insert(fileRecord)
+                .map(true)
+                .recover(err -> this.getByUniqueId(fileRecord.uniqueId())
+                        .compose(existing -> {
+                            if (existing == null) {
+                                return Future.failedFuture(err);
+                            }
+                            log.debug("File record already exists (create race): %s".formatted(fileRecord.uniqueId()));
+                            return Future.succeededFuture(false);
+                        })
+                );
     }
 
     private Future<Boolean> createTolerantOfRace(FileRecord fileRecord) {
-        return this.create(fileRecord)
-                .map(true)
-                .recover(err -> this.getByUniqueId(fileRecord.uniqueId())
-                        .compose(record -> {
-                            if (record != null) {
-                                log.debug("File record already exists (create race): %s".formatted(fileRecord.uniqueId()));
-                                return Future.succeededFuture(false);
-                            }
-                            log.error(err, "Failed to create file record: %s".formatted(fileRecord.uniqueId()));
-                            return Future.failedFuture(err);
-                        })
-                );
+        return this.insertUnlessExists(fileRecord)
+                .compose(inserted -> inserted
+                        ? this.syncAlbumData(fileRecord).map(true)
+                        : Future.succeededFuture(false))
+                .onFailure(err -> log.error(err, "Failed to create file record: %s".formatted(fileRecord.uniqueId())));
     }
 
     @Override
